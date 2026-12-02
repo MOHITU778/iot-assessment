@@ -1,0 +1,91 @@
+# Full stack: TimescaleDB + Go backend + React dashboard + device simulator.
+#   docker compose up --build                                  # everything, public EMQX broker
+#   MQTT_BROKER_URL=tcp://mosquitto:1883 docker compose --profile local-broker up --build
+#                                                              # offline / firewalled: local Mosquitto
+#   docker compose up --build simulator                        # Part 1 only
+# Every value has a working default; override via .env (see .env.example).
+name: iot-telemetry
+
+x-mqtt-env: &mqtt-env
+  MQTT_BROKER_URL: ${MQTT_BROKER_URL:-tcp://broker.emqx.io:1883}
+  MQTT_TOPIC_PREFIX: ${MQTT_TOPIC_PREFIX:-iot-assessment/db0e9aae-520a-4b9e-858a-42dfaee7b50e}
+  MQTT_USERNAME: ${MQTT_USERNAME:-}
+  MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+  MQTT_QOS: ${MQTT_QOS:-1}
+
+services:
+  db:
+    image: timescale/timescaledb:2.17.2-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-iot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-iot}
+      POSTGRES_DB: ${POSTGRES_DB:-iot}
+      TIMESCALEDB_TELEMETRY: "off"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${DB_HOST_PORT:-5433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *mqtt-env
+      HTTP_ADDR: ":8080"
+      DATABASE_URL: postgres://${POSTGRES_USER:-iot}:${POSTGRES_PASSWORD:-iot}@db:5432/${POSTGRES_DB:-iot}?sslmode=disable
+      MQTT_CLIENT_ID_PREFIX: iot-backend
+      INGEST_BATCH_SIZE: ${INGEST_BATCH_SIZE:-200}
+      INGEST_FLUSH_INTERVAL: ${INGEST_FLUSH_INTERVAL:-500ms}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:${BACKEND_HOST_PORT:-8080}:8080"
+    stop_grace_period: 15s
+    # healthcheck defined in the Dockerfile (binary self-check against /readyz)
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      BACKEND_UPSTREAM: backend:8080
+    ports:
+      - "${FRONTEND_HOST_PORT:-3000}:80"
+
+  simulator:
+    build: ./simulator
+    restart: unless-stopped
+    environment:
+      <<: *mqtt-env
+      DEVICE_COUNT: ${DEVICE_COUNT:-5}
+      DEVICE_ID_PREFIX: ${DEVICE_ID_PREFIX:-sensor-}
+      PUBLISH_INTERVAL: ${PUBLISH_INTERVAL:-5s}
+      BBOX_MIN_LAT: ${BBOX_MIN_LAT:-18.0}
+      BBOX_MAX_LAT: ${BBOX_MAX_LAT:-26.0}
+      BBOX_MIN_LON: ${BBOX_MIN_LON:-74.0}
+      BBOX_MAX_LON: ${BBOX_MAX_LON:-83.0}
+      SIM_SEED: ${SIM_SEED:-0}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+  # Optional local broker for offline demos / when public brokers are flaky.
+  mosquitto:
+    image: eclipse-mosquitto:2.0.20
+    profiles: ["local-broker"]
+    restart: unless-stopped
+    volumes:
+      - ./deploy/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    ports:
+      - "127.0.0.1:${MOSQUITTO_HOST_PORT:-1884}:1883"
+
+volumes:
+  db-data:
